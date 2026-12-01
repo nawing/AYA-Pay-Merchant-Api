@@ -11,6 +11,20 @@ export interface InstanceOptions {
     decryptionKey: string;
     phone: string;
     password: string;
+    /**
+     * Optional Redis client (ioredis / @fastify/redis) to share one AYA session across instances
+     * that use the same consumer key + merchant login. Without it each instance logs in on its own,
+     * and AYA's single-session rule makes them expire each other (err 8013).
+     */
+    redis?: SharedRedis;
+    /** Prefix for the Redis keys. Default 'aya-mmqr'. */
+    redisKeyPrefix?: string;
+}
+/** Minimal Redis surface the SDK needs (ioredis-compatible). */
+export interface SharedRedis {
+    get(key: string): Promise<string | null>;
+    set(key: string, value: string, ...args: any[]): Promise<unknown>;
+    del(key: string): Promise<unknown>;
 }
 /**
  * @AYAPayMerchantApi
@@ -50,6 +64,7 @@ declare class AYAPayMerchantClass {
      * post: form-encoded POST with timeout, HTTP status check and safe JSON parsing.
      */
     private post;
+    private postOnce;
     /**
      * getToken
      * @returns {Promise<getTokenResponse>}
@@ -68,7 +83,14 @@ declare class AYAPayMerchantClass {
      * authenticate
      * Reuses cached tokens until they are close to expiry. Concurrent callers share one login.
      */
-    authenticate(force?: boolean): Promise<void>;
+    authenticate(force?: boolean, rejectedApiToken?: string): Promise<void>;
+    private localSessionValid;
+    /** Adopt a shared session if it is valid and is not the token AYA just rejected. */
+    private adoptShared;
+    private refreshSession;
+    private loginFresh;
+    private publishShared;
+    private releaseLock;
     /**
      * authedPost: authenticated call. On 401/403 it re-authenticates once and retries.
      */

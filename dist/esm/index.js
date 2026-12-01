@@ -14,6 +14,8 @@ export function AYAPayMerchantApi(options) {
         decryptionKey: options.decryptionKey,
         phone: options.phone,
         password: options.password,
+        redis: options.redis,
+        redisKeyPrefix: options.redisKeyPrefix,
     });
 }
 /**
@@ -59,6 +61,13 @@ const MAX_TOKEN_AGE_MS = 150_000;
 // How many times to ask for a token when AYA answers without one
 const TOKEN_ATTEMPTS = 3;
 const TOKEN_RETRY_DELAY_MS = 500;
+// AYA gateway throttle (HTTP 429, code 900803): wait this long (or Retry-After, capped) and retry once
+const THROTTLE_RETRY_DELAY_MS = 1_000;
+const THROTTLE_RETRY_MAX_DELAY_MS = 3_000;
+// Shared session (Redis): how long a login lock is held, and how long other instances wait for it
+const LOCK_TTL_MS = 15_000;
+const LOCK_WAIT_MS = 10_000;
+const LOCK_POLL_MS = 250;
 const AUTH_ERROR_PATTERN = /token|unauthori[sz]ed|expired|invalid.?credential|not.?authenticated|login again/i;
 // AYA error codes meaning the merchant session is gone (returned with HTTP 200)
 const AUTH_ERROR_CODES = new Set(['8013']);
@@ -77,6 +86,9 @@ async function withRetry(fn) {
         }
         catch (error) {
             lastError = error;
+            // post() already waited and retried a throttle; hammering more only extends it
+            if (error instanceof AYAPayError && error.status === 429)
+                break;
             if (attempt < TOKEN_ATTEMPTS)
                 await sleep(TOKEN_RETRY_DELAY_MS * attempt);
         }
@@ -99,6 +111,9 @@ class AYAPayMerchantClass {
     #apiToken = '';
     #apiTokenExpiresAt = 0;
     #authInFlight = null;
+    #redis;
+    #sessionKey;
+    #lockKey;
     constructor(options) {
         this.#baseUrl = options.baseUrl;
         this.#prefixUrl = options.prefixUrl;
@@ -107,6 +122,13 @@ class AYAPayMerchantClass {
         this.#decryptionKey = options.decryptionKey;
         this.#phone = options.phone;
         this.#password = options.password;
+        this.#redis = options.redis;
+        const id = crypto.createHash('sha256')
+            .update([options.baseUrl, options.prefixUrl, options.consumerKey, options.phone].join('|'))
+            .digest('hex').slice(0, 16);
+        const prefix = options.redisKeyPrefix ?? 'aya-mmqr';
+        this.#sessionKey = `${prefix}:session:${id}`;
+        this.#lockKey = `${prefix}:login-lock:${id}`;
     }
     /**
      * basicToken
@@ -122,6 +144,21 @@ class AYAPayMerchantClass {
      * post: form-encoded POST with timeout, HTTP status check and safe JSON parsing.
      */
     async post(step, url, headers, body) {
+        try {
+            return await this.postOnce(step, url, headers, body);
+        }
+        catch (error) {
+            if (!(error instanceof AYAPayError) || error.status !== 429)
+                throw error;
+            const retryAfterSec = Number(error.retryAfter);
+            const delay = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+                ? Math.min(retryAfterSec * 1000, THROTTLE_RETRY_MAX_DELAY_MS)
+                : THROTTLE_RETRY_DELAY_MS;
+            await sleep(delay);
+            return await this.postOnce(step, url, headers, body);
+        }
+    }
+    async postOnce(step, url, headers, body) {
         const formBody = new URLSearchParams();
         Object.entries(body).forEach(([key, value]) => {
             if (value !== undefined)
@@ -149,7 +186,11 @@ class AYAPayMerchantClass {
             // keep raw text for the error message
         }
         if (!response.ok) {
-            throw new AYAPayError(step, 'request failed', { status: response.status, body: parsed });
+            const error = new AYAPayError(step, 'request failed', { status: response.status, body: parsed });
+            const retryAfter = response.headers.get('retry-after');
+            if (retryAfter)
+                Object.assign(error, { retryAfter });
+            throw error;
         }
         if (parsed === undefined || typeof parsed !== 'object') {
             throw new AYAPayError(step, 'response is not JSON', { status: response.status, body: parsed });
@@ -205,34 +246,128 @@ class AYAPayMerchantClass {
      * authenticate
      * Reuses cached tokens until they are close to expiry. Concurrent callers share one login.
      */
-    async authenticate(force = false) {
-        if (force)
+    async authenticate(force = false, rejectedApiToken) {
+        if (force) {
+            rejectedApiToken ??= this.#apiToken;
             this.invalidateTokens();
-        const now = Date.now();
-        const keyValid = this.#keyToken && this.#keyTokenExpiresAt > now;
-        const apiValid = this.#apiToken && this.#apiTokenExpiresAt > now;
-        if (keyValid && apiValid)
+        }
+        if (this.localSessionValid())
             return;
         if (!this.#authInFlight) {
-            this.#authInFlight = (async () => {
-                try {
-                    if (!keyValid) {
-                        await withRetry(() => this.getToken());
-                        // a new key token needs a new login
-                        this.#apiToken = '';
-                        this.#apiTokenExpiresAt = 0;
-                    }
-                    await withRetry(() => this.login());
-                }
-                catch (error) {
-                    this.invalidateTokens();
-                    throw error;
-                }
-            })().finally(() => {
+            this.#authInFlight = this.refreshSession(rejectedApiToken).finally(() => {
                 this.#authInFlight = null;
             });
         }
         return this.#authInFlight;
+    }
+    localSessionValid() {
+        const now = Date.now();
+        return !!this.#keyToken && this.#keyTokenExpiresAt > now && !!this.#apiToken && this.#apiTokenExpiresAt > now;
+    }
+    /** Adopt a shared session if it is valid and is not the token AYA just rejected. */
+    async adoptShared(rejectedApiToken) {
+        if (!this.#redis)
+            return false;
+        try {
+            const raw = await this.#redis.get(this.#sessionKey);
+            if (!raw)
+                return false;
+            const shared = JSON.parse(raw);
+            const now = Date.now();
+            if (!shared.apiToken || shared.apiToken === rejectedApiToken)
+                return false;
+            if (!(shared.keyTokenExpiresAt > now && shared.apiTokenExpiresAt > now))
+                return false;
+            this.#keyToken = shared.keyToken;
+            this.#keyTokenExpiresAt = shared.keyTokenExpiresAt;
+            this.#apiToken = shared.apiToken;
+            this.#apiTokenExpiresAt = shared.apiTokenExpiresAt;
+            return true;
+        }
+        catch {
+            return false; // Redis trouble: fall back to logging in locally
+        }
+    }
+    async refreshSession(rejectedApiToken) {
+        if (await this.adoptShared(rejectedApiToken))
+            return;
+        // Only one instance logs in at a time; the others wait for its session
+        let lockOwner = '';
+        if (this.#redis) {
+            const token = crypto.randomUUID();
+            try {
+                const ok = await this.#redis.set(this.#lockKey, token, 'PX', LOCK_TTL_MS, 'NX');
+                if (ok) {
+                    lockOwner = token;
+                }
+                else {
+                    const deadline = Date.now() + LOCK_WAIT_MS;
+                    while (Date.now() < deadline) {
+                        await sleep(LOCK_POLL_MS);
+                        if (await this.adoptShared(rejectedApiToken))
+                            return;
+                    }
+                    // lock holder is stuck: log in ourselves
+                }
+            }
+            catch {
+                // Redis trouble: log in locally
+            }
+        }
+        try {
+            // Someone may have published a session while we took the lock
+            if (lockOwner && await this.adoptShared(rejectedApiToken))
+                return;
+            await this.loginFresh();
+            await this.publishShared();
+        }
+        finally {
+            if (lockOwner)
+                await this.releaseLock(lockOwner);
+        }
+    }
+    async loginFresh() {
+        try {
+            if (!(this.#keyToken && this.#keyTokenExpiresAt > Date.now())) {
+                await withRetry(() => this.getToken());
+                // a new key token needs a new login
+                this.#apiToken = '';
+                this.#apiTokenExpiresAt = 0;
+            }
+            await withRetry(() => this.login());
+        }
+        catch (error) {
+            this.invalidateTokens();
+            throw error;
+        }
+    }
+    async publishShared() {
+        if (!this.#redis)
+            return;
+        const ttl = Math.min(this.#keyTokenExpiresAt, this.#apiTokenExpiresAt) - Date.now();
+        if (ttl <= 0)
+            return;
+        const session = {
+            keyToken: this.#keyToken,
+            keyTokenExpiresAt: this.#keyTokenExpiresAt,
+            apiToken: this.#apiToken,
+            apiTokenExpiresAt: this.#apiTokenExpiresAt,
+        };
+        try {
+            await this.#redis.set(this.#sessionKey, JSON.stringify(session), 'PX', ttl);
+        }
+        catch {
+            // not fatal: other instances will log in themselves
+        }
+    }
+    async releaseLock(owner) {
+        try {
+            if (await this.#redis.get(this.#lockKey) === owner)
+                await this.#redis.del(this.#lockKey);
+        }
+        catch {
+            // lock expires on its own
+        }
     }
     /**
      * authedPost: authenticated call. On 401/403 it re-authenticates once and retries.
@@ -248,7 +383,9 @@ class AYAPayMerchantClass {
     }
     async authedPost(step, path, body) {
         const url = `${this.#baseUrl}/${this.#prefixUrl}/1.0.0/thirdparty/merchant/${path}`;
+        let usedApiToken = '';
         const call = async () => {
+            usedApiToken = this.#apiToken;
             const result = await this.post(step, url, {
                 'Token': `Bearer ${this.#keyToken}`,
                 'Authorization': `Bearer ${this.#apiToken}`,
@@ -268,7 +405,7 @@ class AYAPayMerchantClass {
         }
         catch (error) {
             if (this.isAuthError(error)) {
-                await this.authenticate(true);
+                await this.authenticate(true, usedApiToken);
                 return await call();
             }
             throw error;
