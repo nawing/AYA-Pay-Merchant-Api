@@ -19,6 +19,23 @@ export interface InstanceOptions {
  */
 export declare function AYAPayMerchantApi(options: InstanceOptions): AYAPayMerchantClass;
 /**
+ * @AYAPayError
+ * Thrown for any failed call to AYA. Carries the step that failed,
+ * the HTTP status and AYA's own response so the cause is visible.
+ */
+export declare class AYAPayError extends Error {
+    readonly step: string;
+    readonly status?: number;
+    readonly ayaCode?: number | string;
+    readonly ayaMessage?: string;
+    readonly responseBody?: unknown;
+    constructor(step: string, detail: string, info?: {
+        status?: number;
+        body?: unknown;
+        cause?: unknown;
+    });
+}
+/**
  * @AYAPayMerchantClass
  */
 declare class AYAPayMerchantClass {
@@ -30,6 +47,10 @@ declare class AYAPayMerchantClass {
      */
     private basicToken;
     /**
+     * post: form-encoded POST with timeout, HTTP status check and safe JSON parsing.
+     */
+    private post;
+    /**
      * getToken
      * @returns {Promise<getTokenResponse>}
      */
@@ -40,9 +61,18 @@ declare class AYAPayMerchantClass {
      */
     private login;
     /**
-     * authenticate
+     * invalidate cached tokens so the next call authenticates again
      */
-    authenticate(): Promise<void>;
+    private invalidateTokens;
+    /**
+     * authenticate
+     * Reuses cached tokens until they are close to expiry. Concurrent callers share one login.
+     */
+    authenticate(force?: boolean): Promise<void>;
+    /**
+     * authedPost: authenticated call. On 401/403 it re-authenticates once and retries.
+     */
+    private authedPost;
     /**
      * requestQR
      * @param {PaymentCreateRequest} options

@@ -38,6 +38,43 @@ export function AYAPayMerchantApi(options: InstanceOptions): AYAPayMerchantClass
 }
 
 /**
+ * @AYAPayError
+ * Thrown for any failed call to AYA. Carries the step that failed,
+ * the HTTP status and AYA's own response so the cause is visible.
+ */
+export class AYAPayError extends Error {
+  readonly step: string;
+  readonly status?: number;
+  readonly ayaCode?: number | string;
+  readonly ayaMessage?: string;
+  readonly responseBody?: unknown;
+
+  constructor(step: string, detail: string, info: {status?: number; body?: unknown; cause?: unknown} = {}) {
+    const body: any = info.body;
+    const ayaMessage = body && typeof body === 'object'
+      ? (body.message ?? body.error_description ?? body.error ?? body.fault?.message)
+      : undefined;
+    const ayaCode = body && typeof body === 'object' ? (body.err ?? body.code ?? body.fault?.code) : undefined;
+    const parts = [`[AYA ${step}] ${detail}`];
+    if (info.status !== undefined) parts.push(`HTTP ${info.status}`);
+    if (ayaCode !== undefined) parts.push(`code=${ayaCode}`);
+    if (ayaMessage) parts.push(`message="${ayaMessage}"`);
+    else if (typeof body === 'string' && body) parts.push(`body="${body.slice(0, 300)}"`);
+    super(parts.join(' | '), info.cause !== undefined ? {cause: info.cause} : undefined);
+    this.name = 'AYAPayError';
+    this.step = step;
+    this.status = info.status;
+    this.ayaCode = ayaCode;
+    this.ayaMessage = ayaMessage;
+    this.responseBody = body;
+  }
+}
+
+const REQUEST_TIMEOUT_MS = 15_000;
+// Refresh tokens this long before AYA says they expire
+const TOKEN_EXPIRY_MARGIN_MS = 60_000;
+
+/**
  * @AYAPayMerchantClass
  */
 class AYAPayMerchantClass {
@@ -51,7 +88,10 @@ class AYAPayMerchantClass {
   readonly #password: string;
 
   #keyToken: string = '';
+  #keyTokenExpiresAt: number = 0;
   #apiToken: string = '';
+  #apiTokenExpiresAt: number = 0;
+  #authInFlight: Promise<void> | null = null;
 
   constructor(options: InstanceOptions) {
     this.#baseUrl = options.baseUrl;
@@ -75,49 +115,75 @@ class AYAPayMerchantClass {
   }
 
   /**
+   * post: form-encoded POST with timeout, HTTP status check and safe JSON parsing.
+   */
+  private async post<T>(step: string, url: string, headers: Record<string, string>, body: Record<string, unknown>): Promise<T> {
+    const formBody = new URLSearchParams();
+    Object.entries(body).forEach(([key, value]) => {
+      if (value !== undefined) formBody.append(key, String(value));
+    });
+
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/x-www-form-urlencoded', ...headers},
+        body: formBody,
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+    } catch (error: any) {
+      const reason = error?.name === 'TimeoutError' ? `timed out after ${REQUEST_TIMEOUT_MS}ms` : `network error: ${error?.message ?? error}`;
+      throw new AYAPayError(step, reason, {cause: error});
+    }
+
+    const text = await response.text();
+    let parsed: unknown = text;
+    try {
+      parsed = text ? JSON.parse(text) : undefined;
+    } catch {
+      // keep raw text for the error message
+    }
+
+    if (!response.ok) {
+      throw new AYAPayError(step, 'request failed', {status: response.status, body: parsed});
+    }
+    if (parsed === undefined || typeof parsed !== 'object') {
+      throw new AYAPayError(step, 'response is not JSON', {status: response.status, body: parsed});
+    }
+    return parsed as T;
+  }
+
+  /**
    * getToken
    * @returns {Promise<getTokenResponse>}
    */
   private async getToken(): Promise<getTokenResponse> {
-    try {
-      const config = {
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'Authorization': `Basic ${this.basicToken()}`
-        }
-      };
-      const body = {
-        grant_type: 'client_credentials'
-      }
+    const originResponse = await this.post<{
+      access_token: string;
+      scope: string;
+      token_type: string;
+      expires_in: number;
+    }>('getToken', `${this.#baseUrl}/token`, {
+      'Authorization': `Basic ${this.basicToken()}`
+    }, {
+      grant_type: 'client_credentials'
+    });
 
-      const formBody = new URLSearchParams();
-      Object.entries(body).forEach(([key, value]) => {
-        if (value !== undefined) formBody.append(key, String(value));
-      });
-
-      const response = await fetch(`${this.#baseUrl}/token`, {
-        method: 'POST',
-        headers: config.headers,
-        body: formBody
-      });
-      const originResponse = (await response.json()) as {
-        access_token: string;
-        scope: string;
-        token_type: string;
-        expires_in: number;
-      }
-      const modifiedResponse: getTokenResponse = {
-        accessToken: originResponse.access_token,
-        scope: originResponse.scope,
-        tokenType: originResponse.token_type,
-        expiresIn: originResponse.expires_in,
-      }
-      this.#keyToken = modifiedResponse.accessToken;
-      return modifiedResponse;
-    } catch (error) {
-      console.error(error);
-      throw error;
+    if (!originResponse.access_token) {
+      throw new AYAPayError('getToken', 'no access_token in response (check consumerKey/consumerSecret)', {body: originResponse});
     }
+
+    const modifiedResponse: getTokenResponse = {
+      accessToken: originResponse.access_token,
+      scope: originResponse.scope,
+      tokenType: originResponse.token_type,
+      expiresIn: originResponse.expires_in,
+    }
+    this.#keyToken = modifiedResponse.accessToken;
+    this.#keyTokenExpiresAt = Number(modifiedResponse.expiresIn) > 0
+      ? Date.now() + Number(modifiedResponse.expiresIn) * 1000 - TOKEN_EXPIRY_MARGIN_MS
+      : 0;
+    return modifiedResponse;
   }
 
   /**
@@ -125,43 +191,85 @@ class AYAPayMerchantClass {
    * @returns {Promise<loginResponse>}
    */
   private async login(): Promise<loginResponse> {
-    try {
-      const config = {
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'Token': `Bearer ${this.#keyToken}`
-        }
-      };
-      const body = {
-        phone: this.#phone,
-        password: this.#password,
-      }
+    const loginResponse = await this.post<loginResponse>(
+      'login',
+      `${this.#baseUrl}/${this.#prefixUrl}/1.0.0/thirdparty/merchant/login`,
+      {'Token': `Bearer ${this.#keyToken}`},
+      {phone: this.#phone, password: this.#password}
+    );
 
-      const formBody = new URLSearchParams();
-      Object.entries(body).forEach(([key, value]) => {
-        if (value !== undefined) formBody.append(key, String(value));
-      });
-
-      const response = await fetch(`${this.#baseUrl}/${this.#prefixUrl}/1.0.0/thirdparty/merchant/login`, {
-        method: 'POST',
-        headers: config.headers,
-        body: formBody
-      });
-      const loginResponse = (await response.json()) as loginResponse;
-      this.#apiToken = loginResponse.token.token;
-      return loginResponse;
-    } catch (error) {
-      console.error(error);
-      throw error;
+    if (!loginResponse?.token?.token) {
+      throw new AYAPayError('login', 'no token in login response (check merchant phone/password or account status)', {body: loginResponse});
     }
+
+    this.#apiToken = loginResponse.token.token;
+    const expiredAt = Date.parse(loginResponse.token.expiredAt);
+    this.#apiTokenExpiresAt = Number.isFinite(expiredAt) ? expiredAt - TOKEN_EXPIRY_MARGIN_MS : 0;
+    return loginResponse;
+  }
+
+  /**
+   * invalidate cached tokens so the next call authenticates again
+   */
+  private invalidateTokens(): void {
+    this.#keyToken = '';
+    this.#keyTokenExpiresAt = 0;
+    this.#apiToken = '';
+    this.#apiTokenExpiresAt = 0;
   }
 
   /**
    * authenticate
+   * Reuses cached tokens until they are close to expiry. Concurrent callers share one login.
    */
-  public async authenticate(): Promise<void> {
-    await this.getToken()
-    await this.login()
+  public async authenticate(force: boolean = false): Promise<void> {
+    if (force) this.invalidateTokens();
+    const now = Date.now();
+    const keyValid = this.#keyToken && this.#keyTokenExpiresAt > now;
+    const apiValid = this.#apiToken && this.#apiTokenExpiresAt > now;
+    if (keyValid && apiValid) return;
+
+    if (!this.#authInFlight) {
+      this.#authInFlight = (async () => {
+        try {
+          if (!keyValid) {
+            await this.getToken();
+            // a new key token needs a new login
+            this.#apiToken = '';
+            this.#apiTokenExpiresAt = 0;
+          }
+          await this.login();
+        } catch (error) {
+          this.invalidateTokens();
+          throw error;
+        }
+      })().finally(() => {
+        this.#authInFlight = null;
+      });
+    }
+    return this.#authInFlight;
+  }
+
+  /**
+   * authedPost: authenticated call. On 401/403 it re-authenticates once and retries.
+   */
+  private async authedPost<T>(step: string, path: string, body: Record<string, unknown>): Promise<T> {
+    const url = `${this.#baseUrl}/${this.#prefixUrl}/1.0.0/thirdparty/merchant/${path}`;
+    const call = () => this.post<T>(step, url, {
+      'Token': `Bearer ${this.#keyToken}`,
+      'Authorization': `Bearer ${this.#apiToken}`,
+    }, body);
+
+    await this.authenticate();
+    try {
+      return await call();
+    } catch (error) {
+      if (error instanceof AYAPayError && (error.status === 401 || error.status === 403)) {
+        await this.authenticate(true);
+        return await call();
+      }
+      throw error;
+    }
   }
 
   /**
@@ -171,40 +279,15 @@ class AYAPayMerchantClass {
    * @returns {Promise<PaymentCreateResponse>}
    */
   public async requestQR(options: PaymentCreateRequest): Promise<PaymentCreateResponse> {
-    try {
-      await this.authenticate();
-      const config = {
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'Token': `Bearer ${this.#keyToken}`,
-          'Authorization': `Bearer ${this.#apiToken}`,
-        }
-      };
-      const body = {
-        amount: options.amount,
-        currency: options.currency,
-        externalTransactionId: options.externalTransactionId,
-        externalAdditionalData: options.externalAdditionalData,
-        serviceCode: options.serviceCode,
-        MMQR: options.MMQR,
-        timelimit: options.timelimit,
-      }
-
-      const formBody = new URLSearchParams();
-      Object.entries(body).forEach(([key, value]) => {
-        if (value !== undefined) formBody.append(key, String(value));
-      });
-
-      const response = await fetch(`${this.#baseUrl}/${this.#prefixUrl}/1.0.0/thirdparty/merchant/v2/requestQRPayment`, {
-        method: 'POST',
-        headers: config.headers,
-        body: formBody
-      });
-      return (await response.json()) as PaymentCreateResponse;
-    } catch (error) {
-      console.error(error);
-      throw error;
-    }
+    return this.authedPost<PaymentCreateResponse>('requestQR', 'v2/requestQRPayment', {
+      amount: options.amount,
+      currency: options.currency,
+      externalTransactionId: options.externalTransactionId,
+      externalAdditionalData: options.externalAdditionalData,
+      serviceCode: options.serviceCode,
+      MMQR: options.MMQR,
+      timelimit: options.timelimit,
+    });
   }
 
   /**
@@ -212,35 +295,10 @@ class AYAPayMerchantClass {
    * ...
    */
   public async paymentStatusQR(options: PaymentStatusRequest): Promise<PaymentStatusResponse> {
-    try {
-      await this.authenticate();
-      const config = {
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'Token': `Bearer ${this.#keyToken}`,
-          'Authorization': `Bearer ${this.#apiToken}`,
-        }
-      };
-      const body = {
-        externalTransactionId: options.externalTransactionId,
-        referenceNumber: options.referenceNumber,
-      }
-
-      const formBody = new URLSearchParams();
-      Object.entries(body).forEach(([key, value]) => {
-        if (value !== undefined) formBody.append(key, String(value));
-      });
-
-      const response = await fetch(`${this.#baseUrl}/${this.#prefixUrl}/1.0.0/thirdparty/merchant/checkQRPayment`, {
-        method: 'POST',
-        headers: config.headers,
-        body: formBody
-      });
-      return (await response.json()) as PaymentStatusResponse;
-    } catch (error) {
-      console.error(error);
-      throw error;
-    }
+    return this.authedPost<PaymentStatusResponse>('paymentStatusQR', 'checkQRPayment', {
+      externalTransactionId: options.externalTransactionId,
+      referenceNumber: options.referenceNumber,
+    });
   }
 
   /**
@@ -248,38 +306,13 @@ class AYAPayMerchantClass {
    * ...
    */
   public async requestPush(options: PaymentCreateRequest): Promise<PaymentCreateResponse> {
-    try {
-      await this.authenticate();
-      const config = {
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'Token': `Bearer ${this.#keyToken}`,
-          'Authorization': `Bearer ${this.#apiToken}`,
-        }
-      };
-      const body = {
-        amount: options.amount,
-        currency: options.currency,
-        externalTransactionId: options.externalTransactionId,
-        externalAdditionalData: options.externalAdditionalData,
-        serviceCode: options.serviceCode,
-      }
-
-      const formBody = new URLSearchParams();
-      Object.entries(body).forEach(([key, value]) => {
-        if (value !== undefined) formBody.append(key, String(value));
-      });
-
-      const response = await fetch(`${this.#baseUrl}/${this.#prefixUrl}/1.0.0/thirdparty/merchant/v2/requestPushPayment`, {
-        method: 'POST',
-        headers: config.headers,
-        body: formBody
-      });
-      return (await response.json()) as PaymentCreateResponse;
-    } catch (error) {
-      console.error(error);
-      throw error;
-    }
+    return this.authedPost<PaymentCreateResponse>('requestPush', 'v2/requestPushPayment', {
+      amount: options.amount,
+      currency: options.currency,
+      externalTransactionId: options.externalTransactionId,
+      externalAdditionalData: options.externalAdditionalData,
+      serviceCode: options.serviceCode,
+    });
   }
 
   /**
@@ -287,35 +320,10 @@ class AYAPayMerchantClass {
    * ...
    */
   public async paymentStatusPush(options: PaymentStatusRequest): Promise<PaymentStatusResponse> {
-    try {
-      await this.authenticate();
-      const config = {
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'Token': `Bearer ${this.#keyToken}`,
-          'Authorization': `Bearer ${this.#apiToken}`,
-        }
-      };
-      const body = {
-        externalTransactionId: options.externalTransactionId,
-        referenceNumber: options.referenceNumber,
-      }
-
-      const formBody = new URLSearchParams();
-      Object.entries(body).forEach(([key, value]) => {
-        if (value !== undefined) formBody.append(key, String(value));
-      });
-
-      const response = await fetch(`${this.#baseUrl}/${this.#prefixUrl}/1.0.0/thirdparty/merchant/checkRequestPayment`, {
-        method: 'POST',
-        headers: config.headers,
-        body: formBody
-      });
-      return (await response.json()) as PaymentStatusResponse;
-    } catch (error) {
-      console.error(error);
-      throw error;
-    }
+    return this.authedPost<PaymentStatusResponse>('paymentStatusPush', 'checkRequestPayment', {
+      externalTransactionId: options.externalTransactionId,
+      referenceNumber: options.referenceNumber,
+    });
   }
 
   /**
