@@ -72,7 +72,37 @@ export class AYAPayError extends Error {
 
 const REQUEST_TIMEOUT_MS = 15_000;
 // Refresh tokens this long before AYA says they expire
-const TOKEN_EXPIRY_MARGIN_MS = 60_000;
+const TOKEN_EXPIRY_MARGIN_MS = 30_000;
+// AYA tokens die after ~3 minutes regardless of what they report; never trust a cached token longer than this
+const MAX_TOKEN_AGE_MS = 150_000;
+// How many times to ask for a token when AYA answers without one
+const TOKEN_ATTEMPTS = 3;
+const TOKEN_RETRY_DELAY_MS = 500;
+const AUTH_ERROR_PATTERN = /token|unauthori[sz]ed|expired|invalid.?credential|not.?authenticated|login again/i;
+// AYA error codes meaning the merchant session is gone (returned with HTTP 200)
+const AUTH_ERROR_CODES = new Set(['8013']);
+
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+function expiryFrom(reportedExpiresAt: number): number {
+  const cap = Date.now() + MAX_TOKEN_AGE_MS;
+  return Number.isFinite(reportedExpiresAt) && reportedExpiresAt > Date.now()
+    ? Math.min(reportedExpiresAt - TOKEN_EXPIRY_MARGIN_MS, cap)
+    : cap;
+}
+
+async function withRetry<T>(fn: () => Promise<T>): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= TOKEN_ATTEMPTS; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      lastError = error;
+      if (attempt < TOKEN_ATTEMPTS) await sleep(TOKEN_RETRY_DELAY_MS * attempt);
+    }
+  }
+  throw lastError;
+}
 
 /**
  * @AYAPayMerchantClass
@@ -180,9 +210,9 @@ class AYAPayMerchantClass {
       expiresIn: originResponse.expires_in,
     }
     this.#keyToken = modifiedResponse.accessToken;
-    this.#keyTokenExpiresAt = Number(modifiedResponse.expiresIn) > 0
-      ? Date.now() + Number(modifiedResponse.expiresIn) * 1000 - TOKEN_EXPIRY_MARGIN_MS
-      : 0;
+    this.#keyTokenExpiresAt = expiryFrom(
+      Number(modifiedResponse.expiresIn) > 0 ? Date.now() + Number(modifiedResponse.expiresIn) * 1000 : NaN
+    );
     return modifiedResponse;
   }
 
@@ -203,8 +233,7 @@ class AYAPayMerchantClass {
     }
 
     this.#apiToken = loginResponse.token.token;
-    const expiredAt = Date.parse(loginResponse.token.expiredAt);
-    this.#apiTokenExpiresAt = Number.isFinite(expiredAt) ? expiredAt - TOKEN_EXPIRY_MARGIN_MS : 0;
+    this.#apiTokenExpiresAt = expiryFrom(Date.parse(loginResponse.token.expiredAt));
     return loginResponse;
   }
 
@@ -233,12 +262,12 @@ class AYAPayMerchantClass {
       this.#authInFlight = (async () => {
         try {
           if (!keyValid) {
-            await this.getToken();
+            await withRetry(() => this.getToken());
             // a new key token needs a new login
             this.#apiToken = '';
             this.#apiTokenExpiresAt = 0;
           }
-          await this.login();
+          await withRetry(() => this.login());
         } catch (error) {
           this.invalidateTokens();
           throw error;
@@ -253,18 +282,35 @@ class AYAPayMerchantClass {
   /**
    * authedPost: authenticated call. On 401/403 it re-authenticates once and retries.
    */
+  private isAuthError(error: unknown): boolean {
+    if (!(error instanceof AYAPayError)) return false;
+    if (error.status === 401 || error.status === 403) return true;
+    if (error.ayaCode !== undefined && AUTH_ERROR_CODES.has(String(error.ayaCode))) return true;
+    return AUTH_ERROR_PATTERN.test(`${error.ayaMessage ?? ''} ${typeof error.responseBody === 'string' ? error.responseBody : ''}`);
+  }
+
   private async authedPost<T>(step: string, path: string, body: Record<string, unknown>): Promise<T> {
     const url = `${this.#baseUrl}/${this.#prefixUrl}/1.0.0/thirdparty/merchant/${path}`;
-    const call = () => this.post<T>(step, url, {
-      'Token': `Bearer ${this.#keyToken}`,
-      'Authorization': `Bearer ${this.#apiToken}`,
-    }, body);
+    const call = async () => {
+      const result = await this.post<T>(step, url, {
+        'Token': `Bearer ${this.#keyToken}`,
+        'Authorization': `Bearer ${this.#apiToken}`,
+      }, body);
+      // AYA reports expired sessions in a 200 body (e.g. err 8013): turn that into an auth error
+      const r: any = result;
+      const code = r?.err ?? r?.code;
+      if ((code !== undefined && AUTH_ERROR_CODES.has(String(code))) ||
+          (typeof r?.message === 'string' && /session.*expired|login again/i.test(r.message))) {
+        throw new AYAPayError(step, 'session expired', {status: 200, body: result});
+      }
+      return result;
+    };
 
     await this.authenticate();
     try {
       return await call();
     } catch (error) {
-      if (error instanceof AYAPayError && (error.status === 401 || error.status === 403)) {
+      if (this.isAuthError(error)) {
         await this.authenticate(true);
         return await call();
       }

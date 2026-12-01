@@ -16,9 +16,9 @@ npm install @mmpay/aya-mmqr --save
 
 ## Implementation IDEA
 ```javascript
-import { AYAPayMerchantApi, SDKOptions } from '@mmpay/aya-mmqr';
+import { AYAPayMerchantApi, InstanceOptions } from '@mmpay/aya-mmqr';
 
-const options: SDKOptions = {
+const options: InstanceOptions = {
   baseUrl: 'https://sandboxxxxx.aya-payx.com/api', // <<< Request AYA Team. I cannot disclose here for security reasons
   prefixUrl: 'xxx',  // <<< Request AYA Team. I cannot disclose here for security reasons
   consumerKey: 'YOUR_CONSUMER_KEY',
@@ -61,89 +61,68 @@ const omStatusResponse = await ayaPayClient.paymentStatusPush({
   externalTransactionId: omResponse.data.externalTransactionId,
 })
 console.log(omStatusResponse)
-
-// Now you can call methods like:
-// await ayaPayClient.getToken({ grantType: 'client_credentials' });
 ```
 
-## 📝 SDK Configuration and Initialization
+## 📝 SDK Configuration
 
-The SDK requires specific credentials and endpoint information for initialization.
-
-### `SDKOptions` Interface
-
-This configuration object is passed to the initialization function.
+### `InstanceOptions`
 
 | Property | Type | Required | Description |
 | :--- | :--- | :---: | :--- |
-| `baseUrl` | `string` | **Yes** | The base URL for the AYA Pay API (e.g., `https://api.gateway.com`). |
-| `consumerKey` | `string` | **Yes** | Your merchant consumer key used for generating the Basic Token. |
-| `consumerSecret` | `string` | **Yes** | Your merchant consumer secret used for generating the Basic Token. |
-| `decryptionKey` | `string` | **Yes** | The AES-256-ECB secret key for decrypting payment callback data. |
-| `basicKey` | `string` | No | *(Present in interface but currently unused in methods)*. |
+| `baseUrl` | `string` | **Yes** | AYA Pay API base URL (ask the AYA team). |
+| `prefixUrl` | `string` | **Yes** | API path prefix (ask the AYA team). |
+| `consumerKey` | `string` | **Yes** | Merchant consumer key (used for the Basic token). |
+| `consumerSecret` | `string` | **Yes** | Merchant consumer secret (used for the Basic token). |
+| `decryptionKey` | `string` | **Yes** | 32-byte AES-256-ECB key for decrypting callbacks. |
+| `phone` | `string` | **Yes** | Merchant app phone number. |
+| `password` | `string` | **Yes** | Merchant app password or PIN. |
 
-### Initialization Example (TypeScript)
-
-The `AYAPayMerchantApi` function returns a class instance containing all core methods.
-
-```javascript
-import { AYAPayMerchantApi, SDKOptions } from '@mmpay/aya-mmqr';
-
-const options: SDKOptions = {
-  baseUrl: 'https://sandbox.ayapay.com/api', // <<< Request HERE I cannot disclose for security reasons
-  consumerKey: 'YOUR_CONSUMER_KEY',
-  consumerSecret: 'YOUR_CONSUMER_SECRET',
-  decryptionKey: 'YOUR_DECRYPTION_KEY_32_BYTES',
-  basicKey: '', // Can be an empty string
-};
-
-const ayaPayClient = AYAPayMerchantApi(options);
-
-// Now you can call methods like:
-// await ayaPayClient.getToken({ grantType: 'client_credentials' });
-```
+Create **one client per merchant account** and reuse it; it caches tokens internally.
 
 ---
 
 ## 🔑 Authentication and Token Management
 
-All merchant API interactions require two tokens: the **Key Token** (for `Token` header) and the **API Token** (for `Authorization` header).
+Authentication is automatic. You never call `getToken` or `login` yourself (they are private).
+Every payment / status call:
 
-### 1. `getToken()`
+1. Gets a **Key Token** (`/token`, client credentials → `Token` header) and logs in for an **API Token** (`/thirdparty/merchant/login` → `Authorization` header) when needed.
+2. Caches both tokens. A token is reused for at most **2.5 minutes** (AYA sessions die after ~3 minutes, whatever expiry they report), or until 30 s before AYA's reported expiry if that is sooner.
+3. Retries token / login requests up to **3 times** (0.5 s, 1 s backoff) if AYA fails or answers without a token.
+4. If a call fails because the session is gone, it logs in again and retries the call **once**. This covers HTTP `401`/`403`, AYA error code `8013` ("Your session has expired, please login again.", returned with HTTP 200) and messages mentioning token / expired / unauthorized.
+5. Concurrent calls share a single login.
 
-Requests the primary Key Token using the Client Credentials grant type. This token is stored internally and used in the `Token` header.
+To force a fresh login manually:
 
-| Parameter | Type | Description |
-| :--- | :--- | :--- |
-| `options.grantType` | `string` | Must be set to `'client_credentials'`. |
+```javascript
+await ayaPayClient.authenticate(true);
+```
 
-#### `getTokenResponse` (Success Response)
+> **Note:** AYA appears to allow one active session per merchant account. If two services log in with the same phone/password, they will keep expiring each other's session (error `8013`). The SDK recovers automatically, but give each service its own merchant login to avoid it.
 
-| Property | Type | Description |
-| :--- | :--- | :--- |
-| `accessToken` | `string` | The Key Token obtained. |
-| `tokenType` | `string` | Token type, e.g., `'Bearer'`. |
-| `expiresIn` | `number` | Token expiry time in seconds. |
+### Errors
 
-### 2. `login(options: loginRequest)`
+Every failed AYA call throws `AYAPayError`:
 
-Authenticates the merchant to retrieve the merchant-specific API Token and Refresh Token.
+| Property | Description |
+| :--- | :--- |
+| `step` | Which call failed (`getToken`, `login`, `requestQR`, ...). |
+| `status` | HTTP status, if a response arrived. |
+| `ayaCode` | AYA's `err` / `code` value. |
+| `ayaMessage` | AYA's message. |
+| `responseBody` | Raw parsed response. |
 
-#### `loginRequest` (Parameters)
+Each HTTP request times out after **15 s**.
 
-| Property | Type | Description |
-| :--- | :--- | :--- |
-| `phone` | `string` | Merchant's registered phone number. |
-| `password` | `string` | Merchant's password. |
+```javascript
+import { AYAPayError } from '@mmpay/aya-mmqr';
 
-#### `loginResponse` (Success Response)
-
-| Property | Type | Description |
-| :--- | :--- | :--- |
-| `err` | `number` | Error code (0 for success). |
-| `message` | `string` | Status message. |
-| `token.token` | `string` | The API Token, stored internally and used for payment methods. |
-| `refreshToken.token` | `string` | The Refresh Token. |
+try {
+  await ayaPayClient.requestQR({ ... });
+} catch (e) {
+  if (e instanceof AYAPayError) console.error(e.step, e.ayaCode, e.ayaMessage);
+}
+```
 
 ---
 
