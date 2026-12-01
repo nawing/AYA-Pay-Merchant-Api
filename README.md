@@ -91,6 +91,7 @@ Every payment / status call:
 3. Retries token / login requests up to **3 times** (0.5 s, 1 s backoff) if AYA fails or answers without a token.
 4. If a call fails because the session is gone, it logs in again and retries the call **once**. This covers HTTP `401`/`403`, AYA error code `8013` ("Your session has expired, please login again.", returned with HTTP 200) and messages mentioning token / expired / unauthorized.
 5. Concurrent calls share a single login.
+6. If AYA's gateway throttles a request (HTTP `429`, code `900803` "Message throttled out"), the SDK waits 1 s (or `Retry-After`, max 3 s) and retries it **once**. The throttle quota is per consumer key, so every service using the same key shares it.
 
 To force a fresh login manually:
 

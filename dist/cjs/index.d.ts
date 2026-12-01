@@ -72,6 +72,7 @@ declare class AYAPayMerchantClass {
     /**
      * authedPost: authenticated call. On 401/403 it re-authenticates once and retries.
      */
+    private isAuthError;
     private authedPost;
     /**
      * requestQR

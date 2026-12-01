@@ -78,6 +78,9 @@ const MAX_TOKEN_AGE_MS = 150_000;
 // How many times to ask for a token when AYA answers without one
 const TOKEN_ATTEMPTS = 3;
 const TOKEN_RETRY_DELAY_MS = 500;
+// AYA gateway throttle (HTTP 429, code 900803): wait this long (or Retry-After, capped) and retry once
+const THROTTLE_RETRY_DELAY_MS = 1_000;
+const THROTTLE_RETRY_MAX_DELAY_MS = 3_000;
 const AUTH_ERROR_PATTERN = /token|unauthori[sz]ed|expired|invalid.?credential|not.?authenticated|login again/i;
 // AYA error codes meaning the merchant session is gone (returned with HTTP 200)
 const AUTH_ERROR_CODES = new Set(['8013']);
@@ -98,6 +101,8 @@ async function withRetry<T>(fn: () => Promise<T>): Promise<T> {
       return await fn();
     } catch (error) {
       lastError = error;
+      // post() already waited and retried a throttle; hammering more only extends it
+      if (error instanceof AYAPayError && error.status === 429) break;
       if (attempt < TOKEN_ATTEMPTS) await sleep(TOKEN_RETRY_DELAY_MS * attempt);
     }
   }
@@ -148,6 +153,20 @@ class AYAPayMerchantClass {
    * post: form-encoded POST with timeout, HTTP status check and safe JSON parsing.
    */
   private async post<T>(step: string, url: string, headers: Record<string, string>, body: Record<string, unknown>): Promise<T> {
+    try {
+      return await this.postOnce<T>(step, url, headers, body);
+    } catch (error) {
+      if (!(error instanceof AYAPayError) || error.status !== 429) throw error;
+      const retryAfterSec = Number((error as AYAPayError & {retryAfter?: string}).retryAfter);
+      const delay = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+        ? Math.min(retryAfterSec * 1000, THROTTLE_RETRY_MAX_DELAY_MS)
+        : THROTTLE_RETRY_DELAY_MS;
+      await sleep(delay);
+      return await this.postOnce<T>(step, url, headers, body);
+    }
+  }
+
+  private async postOnce<T>(step: string, url: string, headers: Record<string, string>, body: Record<string, unknown>): Promise<T> {
     const formBody = new URLSearchParams();
     Object.entries(body).forEach(([key, value]) => {
       if (value !== undefined) formBody.append(key, String(value));
@@ -175,7 +194,10 @@ class AYAPayMerchantClass {
     }
 
     if (!response.ok) {
-      throw new AYAPayError(step, 'request failed', {status: response.status, body: parsed});
+      const error = new AYAPayError(step, 'request failed', {status: response.status, body: parsed});
+      const retryAfter = response.headers.get('retry-after');
+      if (retryAfter) Object.assign(error, {retryAfter});
+      throw error;
     }
     if (parsed === undefined || typeof parsed !== 'object') {
       throw new AYAPayError(step, 'response is not JSON', {status: response.status, body: parsed});
