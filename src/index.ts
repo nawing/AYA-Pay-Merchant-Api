@@ -18,6 +18,28 @@ export interface InstanceOptions {
   decryptionKey: string;
   phone: string;
   password: string;
+  /**
+   * Optional Redis client (ioredis / @fastify/redis) to share one AYA session across instances
+   * that use the same consumer key + merchant login. Without it each instance logs in on its own,
+   * and AYA's single-session rule makes them expire each other (err 8013).
+   */
+  redis?: SharedRedis;
+  /** Prefix for the Redis keys. Default 'aya-mmqr'. */
+  redisKeyPrefix?: string;
+}
+
+/** Minimal Redis surface the SDK needs (ioredis-compatible). */
+export interface SharedRedis {
+  get(key: string): Promise<string | null>;
+  set(key: string, value: string, ...args: any[]): Promise<unknown>;
+  del(key: string): Promise<unknown>;
+}
+
+interface SharedSession {
+  keyToken: string;
+  keyTokenExpiresAt: number;
+  apiToken: string;
+  apiTokenExpiresAt: number;
 }
 
 /**
@@ -34,6 +56,8 @@ export function AYAPayMerchantApi(options: InstanceOptions): AYAPayMerchantClass
     decryptionKey: options.decryptionKey,
     phone: options.phone,
     password: options.password,
+    redis: options.redis,
+    redisKeyPrefix: options.redisKeyPrefix,
   })
 }
 
@@ -81,6 +105,10 @@ const TOKEN_RETRY_DELAY_MS = 500;
 // AYA gateway throttle (HTTP 429, code 900803): wait this long (or Retry-After, capped) and retry once
 const THROTTLE_RETRY_DELAY_MS = 1_000;
 const THROTTLE_RETRY_MAX_DELAY_MS = 3_000;
+// Shared session (Redis): how long a login lock is held, and how long other instances wait for it
+const LOCK_TTL_MS = 15_000;
+const LOCK_WAIT_MS = 10_000;
+const LOCK_POLL_MS = 250;
 const AUTH_ERROR_PATTERN = /token|unauthori[sz]ed|expired|invalid.?credential|not.?authenticated|login again/i;
 // AYA error codes meaning the merchant session is gone (returned with HTTP 200)
 const AUTH_ERROR_CODES = new Set(['8013']);
@@ -127,6 +155,9 @@ class AYAPayMerchantClass {
   #apiToken: string = '';
   #apiTokenExpiresAt: number = 0;
   #authInFlight: Promise<void> | null = null;
+  readonly #redis?: SharedRedis;
+  readonly #sessionKey: string;
+  readonly #lockKey: string;
 
   constructor(options: InstanceOptions) {
     this.#baseUrl = options.baseUrl;
@@ -136,6 +167,13 @@ class AYAPayMerchantClass {
     this.#decryptionKey = options.decryptionKey;
     this.#phone = options.phone;
     this.#password = options.password;
+    this.#redis = options.redis;
+    const id = crypto.createHash('sha256')
+      .update([options.baseUrl, options.prefixUrl, options.consumerKey, options.phone].join('|'))
+      .digest('hex').slice(0, 16);
+    const prefix = options.redisKeyPrefix ?? 'aya-mmqr';
+    this.#sessionKey = `${prefix}:session:${id}`;
+    this.#lockKey = `${prefix}:login-lock:${id}`;
   }
 
   /**
@@ -273,32 +311,118 @@ class AYAPayMerchantClass {
    * authenticate
    * Reuses cached tokens until they are close to expiry. Concurrent callers share one login.
    */
-  public async authenticate(force: boolean = false): Promise<void> {
-    if (force) this.invalidateTokens();
-    const now = Date.now();
-    const keyValid = this.#keyToken && this.#keyTokenExpiresAt > now;
-    const apiValid = this.#apiToken && this.#apiTokenExpiresAt > now;
-    if (keyValid && apiValid) return;
+  public async authenticate(force: boolean = false, rejectedApiToken?: string): Promise<void> {
+    if (force) {
+      rejectedApiToken ??= this.#apiToken;
+      this.invalidateTokens();
+    }
+    if (this.localSessionValid()) return;
 
     if (!this.#authInFlight) {
-      this.#authInFlight = (async () => {
-        try {
-          if (!keyValid) {
-            await withRetry(() => this.getToken());
-            // a new key token needs a new login
-            this.#apiToken = '';
-            this.#apiTokenExpiresAt = 0;
-          }
-          await withRetry(() => this.login());
-        } catch (error) {
-          this.invalidateTokens();
-          throw error;
-        }
-      })().finally(() => {
+      this.#authInFlight = this.refreshSession(rejectedApiToken).finally(() => {
         this.#authInFlight = null;
       });
     }
     return this.#authInFlight;
+  }
+
+  private localSessionValid(): boolean {
+    const now = Date.now();
+    return !!this.#keyToken && this.#keyTokenExpiresAt > now && !!this.#apiToken && this.#apiTokenExpiresAt > now;
+  }
+
+  /** Adopt a shared session if it is valid and is not the token AYA just rejected. */
+  private async adoptShared(rejectedApiToken?: string): Promise<boolean> {
+    if (!this.#redis) return false;
+    try {
+      const raw = await this.#redis.get(this.#sessionKey);
+      if (!raw) return false;
+      const shared = JSON.parse(raw) as SharedSession;
+      const now = Date.now();
+      if (!shared.apiToken || shared.apiToken === rejectedApiToken) return false;
+      if (!(shared.keyTokenExpiresAt > now && shared.apiTokenExpiresAt > now)) return false;
+      this.#keyToken = shared.keyToken;
+      this.#keyTokenExpiresAt = shared.keyTokenExpiresAt;
+      this.#apiToken = shared.apiToken;
+      this.#apiTokenExpiresAt = shared.apiTokenExpiresAt;
+      return true;
+    } catch {
+      return false; // Redis trouble: fall back to logging in locally
+    }
+  }
+
+  private async refreshSession(rejectedApiToken?: string): Promise<void> {
+    if (await this.adoptShared(rejectedApiToken)) return;
+
+    // Only one instance logs in at a time; the others wait for its session
+    let lockOwner = '';
+    if (this.#redis) {
+      const token = crypto.randomUUID();
+      try {
+        const ok = await this.#redis.set(this.#lockKey, token, 'PX', LOCK_TTL_MS, 'NX');
+        if (ok) {
+          lockOwner = token;
+        } else {
+          const deadline = Date.now() + LOCK_WAIT_MS;
+          while (Date.now() < deadline) {
+            await sleep(LOCK_POLL_MS);
+            if (await this.adoptShared(rejectedApiToken)) return;
+          }
+          // lock holder is stuck: log in ourselves
+        }
+      } catch {
+        // Redis trouble: log in locally
+      }
+    }
+
+    try {
+      // Someone may have published a session while we took the lock
+      if (lockOwner && await this.adoptShared(rejectedApiToken)) return;
+      await this.loginFresh();
+      await this.publishShared();
+    } finally {
+      if (lockOwner) await this.releaseLock(lockOwner);
+    }
+  }
+
+  private async loginFresh(): Promise<void> {
+    try {
+      if (!(this.#keyToken && this.#keyTokenExpiresAt > Date.now())) {
+        await withRetry(() => this.getToken());
+        // a new key token needs a new login
+        this.#apiToken = '';
+        this.#apiTokenExpiresAt = 0;
+      }
+      await withRetry(() => this.login());
+    } catch (error) {
+      this.invalidateTokens();
+      throw error;
+    }
+  }
+
+  private async publishShared(): Promise<void> {
+    if (!this.#redis) return;
+    const ttl = Math.min(this.#keyTokenExpiresAt, this.#apiTokenExpiresAt) - Date.now();
+    if (ttl <= 0) return;
+    const session: SharedSession = {
+      keyToken: this.#keyToken,
+      keyTokenExpiresAt: this.#keyTokenExpiresAt,
+      apiToken: this.#apiToken,
+      apiTokenExpiresAt: this.#apiTokenExpiresAt,
+    };
+    try {
+      await this.#redis.set(this.#sessionKey, JSON.stringify(session), 'PX', ttl);
+    } catch {
+      // not fatal: other instances will log in themselves
+    }
+  }
+
+  private async releaseLock(owner: string): Promise<void> {
+    try {
+      if (await this.#redis!.get(this.#lockKey) === owner) await this.#redis!.del(this.#lockKey);
+    } catch {
+      // lock expires on its own
+    }
   }
 
   /**
@@ -313,7 +437,9 @@ class AYAPayMerchantClass {
 
   private async authedPost<T>(step: string, path: string, body: Record<string, unknown>): Promise<T> {
     const url = `${this.#baseUrl}/${this.#prefixUrl}/1.0.0/thirdparty/merchant/${path}`;
+    let usedApiToken = '';
     const call = async () => {
+      usedApiToken = this.#apiToken;
       const result = await this.post<T>(step, url, {
         'Token': `Bearer ${this.#keyToken}`,
         'Authorization': `Bearer ${this.#apiToken}`,
@@ -333,7 +459,7 @@ class AYAPayMerchantClass {
       return await call();
     } catch (error) {
       if (this.isAuthError(error)) {
-        await this.authenticate(true);
+        await this.authenticate(true, usedApiToken);
         return await call();
       }
       throw error;

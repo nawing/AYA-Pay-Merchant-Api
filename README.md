@@ -76,6 +76,8 @@ console.log(omStatusResponse)
 | `decryptionKey` | `string` | **Yes** | 32-byte AES-256-ECB key for decrypting callbacks. |
 | `phone` | `string` | **Yes** | Merchant app phone number. |
 | `password` | `string` | **Yes** | Merchant app password or PIN. |
+| `redis` | `SharedRedis` | No | Redis client (ioredis / `@fastify/redis`) to share one AYA session across instances. See below. |
+| `redisKeyPrefix` | `string` | No | Prefix for the Redis keys (default `aya-mmqr`). |
 
 Create **one client per merchant account** and reuse it; it caches tokens internally.
 
@@ -99,7 +101,22 @@ To force a fresh login manually:
 await ayaPayClient.authenticate(true);
 ```
 
-> **Note:** AYA appears to allow one active session per merchant account. If two services log in with the same phone/password, they will keep expiring each other's session (error `8013`). The SDK recovers automatically, but give each service its own merchant login to avoid it.
+### Running several instances on one key
+
+AYA allows one active session per merchant login, so separate instances that each log in keep expiring each other (error `8013`) and multiply token traffic against the per-key throttle.
+Pass the same Redis to every instance:
+
+```javascript
+import Redis from 'ioredis';
+
+const ayaPayClient = AYAPayMerchantApi({ ...options, redis: new Redis(process.env.REDIS_URI) });
+```
+
+- Instances with the same `baseUrl` + `prefixUrl` + `consumerKey` + `phone` share one session (Redis key `aya-mmqr:session:<hash>`; no secrets in the key).
+- Only one instance logs in at a time (Redis lock, 15 s); the others wait up to 10 s and reuse its tokens.
+- After an `8013`, an instance logs in again only if no one has already replaced the rejected token, so a session kill causes one login, not one per instance.
+- If Redis is unavailable, each instance falls back to logging in on its own.
+
 
 ### Errors
 
