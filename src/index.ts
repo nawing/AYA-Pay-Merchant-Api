@@ -115,6 +115,21 @@ const AUTH_ERROR_CODES = new Set(['8013']);
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
+/**
+ * AYA allows one session per merchant login, so the shared session is named after the account
+ * (consumer key + merchant phone) and nothing else. URLs are left out on purpose: services that
+ * spell the same AYA endpoint differently (trailing slash, http/https) must still share one
+ * session, or each one's login ends the others' (err 8013). Phone numbers are compared by their
+ * national digits, so 09..., 959... and +959... are the same account.
+ */
+export function sessionIdFor(consumerKey: string, phone: string): string {
+  const digits = String(phone).replace(/\D/g, '');
+  const national = digits.replace(/^(?:95|0)+/, '');
+  return crypto.createHash('sha256')
+    .update([String(consumerKey).trim(), national].join('|'))
+    .digest('hex').slice(0, 16);
+}
+
 function expiryFrom(reportedExpiresAt: number): number {
   const cap = Date.now() + MAX_TOKEN_AGE_MS;
   return Number.isFinite(reportedExpiresAt) && reportedExpiresAt > Date.now()
@@ -168,9 +183,7 @@ class AYAPayMerchantClass {
     this.#phone = options.phone;
     this.#password = options.password;
     this.#redis = options.redis;
-    const id = crypto.createHash('sha256')
-      .update([options.baseUrl, options.prefixUrl, options.consumerKey, options.phone].join('|'))
-      .digest('hex').slice(0, 16);
+    const id = sessionIdFor(options.consumerKey, options.phone);
     const prefix = options.redisKeyPrefix ?? 'aya-mmqr';
     this.#sessionKey = `${prefix}:session:${id}`;
     this.#lockKey = `${prefix}:login-lock:${id}`;
@@ -311,7 +324,7 @@ class AYAPayMerchantClass {
    * authenticate
    * Reuses cached tokens until they are close to expiry. Concurrent callers share one login.
    */
-  public async authenticate(force: boolean = false, rejectedApiToken?: string): Promise<void> {
+  public async authenticate(force: boolean = false, rejectedApiToken?: string, skipShared: boolean = false): Promise<void> {
     if (force) {
       rejectedApiToken ??= this.#apiToken;
       this.invalidateTokens();
@@ -319,7 +332,7 @@ class AYAPayMerchantClass {
     if (this.localSessionValid()) return;
 
     if (!this.#authInFlight) {
-      this.#authInFlight = this.refreshSession(rejectedApiToken).finally(() => {
+      this.#authInFlight = this.refreshSession(rejectedApiToken, skipShared).finally(() => {
         this.#authInFlight = null;
       });
     }
@@ -351,8 +364,8 @@ class AYAPayMerchantClass {
     }
   }
 
-  private async refreshSession(rejectedApiToken?: string): Promise<void> {
-    if (await this.adoptShared(rejectedApiToken)) return;
+  private async refreshSession(rejectedApiToken?: string, skipShared: boolean = false): Promise<void> {
+    if (!skipShared && await this.adoptShared(rejectedApiToken)) return;
 
     // Only one instance logs in at a time; the others wait for its session
     let lockOwner = '';
@@ -366,6 +379,7 @@ class AYAPayMerchantClass {
           const deadline = Date.now() + LOCK_WAIT_MS;
           while (Date.now() < deadline) {
             await sleep(LOCK_POLL_MS);
+            // Another instance finished logging in: its session is brand new, safe to use
             if (await this.adoptShared(rejectedApiToken)) return;
           }
           // lock holder is stuck: log in ourselves
@@ -458,12 +472,18 @@ class AYAPayMerchantClass {
     try {
       return await call();
     } catch (error) {
-      if (this.isAuthError(error)) {
-        await this.authenticate(true, usedApiToken);
-        return await call();
-      }
-      throw error;
+      if (!this.isAuthError(error)) throw error;
     }
+    // Session gone: take a session someone else just logged in with, or log in
+    await this.authenticate(true, usedApiToken);
+    try {
+      return await call();
+    } catch (error) {
+      if (!this.isAuthError(error)) throw error;
+    }
+    // Rejected again (the shared session was stale too): log in ourselves, don't reuse Redis
+    await this.authenticate(true, usedApiToken, true);
+    return await call();
   }
 
   /**

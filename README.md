@@ -91,7 +91,7 @@ Every payment / status call:
 1. Gets a **Key Token** (`/token`, client credentials → `Token` header) and logs in for an **API Token** (`/thirdparty/merchant/login` → `Authorization` header) when needed.
 2. Caches both tokens. A token is reused for at most **2.5 minutes** (AYA sessions die after ~3 minutes, whatever expiry they report), or until 30 s before AYA's reported expiry if that is sooner.
 3. Retries token / login requests up to **3 times** (0.5 s, 1 s backoff) if AYA fails or answers without a token.
-4. If a call fails because the session is gone, it logs in again and retries the call **once**. This covers HTTP `401`/`403`, AYA error code `8013` ("Your session has expired, please login again.", returned with HTTP 200) and messages mentioning token / expired / unauthorized.
+4. If a call fails because the session is gone, it logs in again and retries the call. If that is rejected too, it logs in once more without reusing the shared session, and retries a last time. This covers HTTP `401`/`403`, AYA error code `8013` ("Your session has expired, please login again.", returned with HTTP 200) and messages mentioning token / expired / unauthorized.
 5. Concurrent calls share a single login.
 6. If AYA's gateway throttles a request (HTTP `429`, code `900803` "Message throttled out"), the SDK waits 1 s (or `Retry-After`, max 3 s) and retries it **once**. The throttle quota is per consumer key, so every service using the same key shares it.
 
@@ -112,7 +112,7 @@ import Redis from 'ioredis';
 const ayaPayClient = AYAPayMerchantApi({ ...options, redis: new Redis(process.env.REDIS_URI) });
 ```
 
-- Instances with the same `baseUrl` + `prefixUrl` + `consumerKey` + `phone` share one session (Redis key `aya-mmqr:session:<hash>`; no secrets in the key).
+- Instances with the same `consumerKey` + merchant `phone` share one session (Redis key `aya-mmqr:session:<hash>`; no secrets in the key). URLs are not part of it, and `09…`, `959…` and `+959…` are the same phone, so differently written settings still share.
 - Only one instance logs in at a time (Redis lock, 15 s); the others wait up to 10 s and reuse its tokens.
 - After an `8013`, an instance logs in again only if no one has already replaced the rejected token, so a session kill causes one login, not one per instance.
 - If Redis is unavailable, each instance falls back to logging in on its own.

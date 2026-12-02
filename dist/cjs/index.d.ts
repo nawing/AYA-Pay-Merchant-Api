@@ -50,6 +50,14 @@ export declare class AYAPayError extends Error {
     });
 }
 /**
+ * AYA allows one session per merchant login, so the shared session is named after the account
+ * (consumer key + merchant phone) and nothing else. URLs are left out on purpose: services that
+ * spell the same AYA endpoint differently (trailing slash, http/https) must still share one
+ * session, or each one's login ends the others' (err 8013). Phone numbers are compared by their
+ * national digits, so 09..., 959... and +959... are the same account.
+ */
+export declare function sessionIdFor(consumerKey: string, phone: string): string;
+/**
  * @AYAPayMerchantClass
  */
 declare class AYAPayMerchantClass {
@@ -83,7 +91,7 @@ declare class AYAPayMerchantClass {
      * authenticate
      * Reuses cached tokens until they are close to expiry. Concurrent callers share one login.
      */
-    authenticate(force?: boolean, rejectedApiToken?: string): Promise<void>;
+    authenticate(force?: boolean, rejectedApiToken?: string, skipShared?: boolean): Promise<void>;
     private localSessionValid;
     /** Adopt a shared session if it is valid and is not the token AYA just rejected. */
     private adoptShared;
