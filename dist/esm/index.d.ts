@@ -57,6 +57,10 @@ export declare class AYAPayError extends Error {
  * national digits, so 09..., 959... and +959... are the same account.
  */
 export declare function sessionIdFor(consumerKey: string, phone: string): string;
+interface RejectedTokens {
+    keyToken?: string;
+    apiToken?: string;
+}
 /**
  * @AYAPayMerchantClass
  */
@@ -89,14 +93,22 @@ declare class AYAPayMerchantClass {
     private invalidateTokens;
     /**
      * authenticate
-     * Reuses cached tokens until they are close to expiry. Concurrent callers share one login.
+     * Reuses cached tokens until they are close to expiry. Concurrent callers share one refresh.
+     * The key token (~60 min) is refreshed on its own; the merchant login (~7 days) is only redone
+     * when it expires or AYA rejects it.
      */
-    authenticate(force?: boolean, rejectedApiToken?: string, skipShared?: boolean): Promise<void>;
+    authenticate(force?: boolean, rejected?: RejectedTokens, skipShared?: boolean): Promise<void>;
+    private keyTokenValid;
+    private apiTokenValid;
     private localSessionValid;
-    /** Adopt a shared session if it is valid and is not the token AYA just rejected. */
+    /**
+     * Take whatever valid tokens the shared session holds (skipping ones AYA just rejected).
+     * Returns true when we now have a complete session.
+     */
     private adoptShared;
     private refreshSession;
-    private loginFresh;
+    /** Fetch only what is missing: a new key token does not need a new login. */
+    private refreshMissing;
     private publishShared;
     private releaseLock;
     /**

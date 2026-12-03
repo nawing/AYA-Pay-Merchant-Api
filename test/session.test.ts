@@ -1,4 +1,4 @@
-import {afterEach, describe, expect, test} from 'bun:test';
+import {afterEach, describe, expect, setSystemTime, test} from 'bun:test';
 import {AYAPayMerchantApi, sessionIdFor, type SharedRedis} from '../dist/esm/index.js';
 
 const memoryRedis = (): SharedRedis & {store: Map<string, string>} => {
@@ -40,7 +40,7 @@ const fakeAya = (options: {kickAfterLogins?: number} = {}) => {
         liveToken = `someone-else-${loginCount}`;
         return json({token: {token: ours, expiredAt: new Date(Date.now() + 600_000).toISOString()}});
       }
-      return json({token: {token: liveToken, expiredAt: new Date(Date.now() + 600_000).toISOString()}});
+      return json({token: {token: liveToken, expiredAt: new Date(Date.now() + 7 * 24 * 3600_000).toISOString()}});
     }
     calls.push('requestQR');
     const auth = (init.headers as Record<string, string>).Authorization;
@@ -115,5 +115,51 @@ describe('session expired (8013)', () => {
     fakeAya({kickAfterLogins: 2});
     const res = await client(memoryRedis()).requestQR(qr);
     expect(res.err).toBe(200);
+  });
+});
+
+describe('token reuse (no needless /token or login)', () => {
+  afterEach(() => setSystemTime());
+  const count = (calls: string[], name: string) => calls.filter(c => c === name).length;
+
+  test('many calls, including concurrent ones, use one /token and one login', async () => {
+    const aya = fakeAya();
+    const api = client();
+    await Promise.all([api.requestQR(qr), api.requestQR(qr), api.requestQR(qr)]);
+    for (let i = 0; i < 5; i++) await api.requestQR(qr);
+    expect(count(aya.calls, 'token')).toBe(1);
+    expect(count(aya.calls, 'login')).toBe(1);
+  });
+
+  test('still cached 30 minutes later', async () => {
+    const aya = fakeAya();
+    const api = client();
+    await api.requestQR(qr);
+    setSystemTime(new Date(Date.now() + 30 * 60_000));
+    await api.requestQR(qr);
+    expect(count(aya.calls, 'token')).toBe(1);
+    expect(count(aya.calls, 'login')).toBe(1);
+  });
+
+  test('after the key token expires (1h) only /token is called again, not login', async () => {
+    const aya = fakeAya();
+    const api = client();
+    await api.requestQR(qr);
+    setSystemTime(new Date(Date.now() + 61 * 60_000));
+    const res = await api.requestQR(qr);
+    expect(res.err).toBe(200);
+    expect(count(aya.calls, 'token')).toBe(2);
+    expect(count(aya.calls, 'login')).toBe(1);
+  });
+
+  test('a second service sharing Redis after the key token expired does not log in again', async () => {
+    const aya = fakeAya();
+    const redis = memoryRedis();
+    await client(redis).requestQR(qr);
+    setSystemTime(new Date(Date.now() + 61 * 60_000));
+    await client(redis).requestQR(qr);
+    await client(redis).requestQR(qr);
+    expect(count(aya.calls, 'token')).toBe(2);
+    expect(count(aya.calls, 'login')).toBe(1);
   });
 });

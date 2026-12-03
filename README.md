@@ -89,7 +89,9 @@ Authentication is automatic. You never call `getToken` or `login` yourself (they
 Every payment / status call:
 
 1. Gets a **Key Token** (`/token`, client credentials → `Token` header) and logs in for an **API Token** (`/thirdparty/merchant/login` → `Authorization` header) when needed.
-2. Caches both tokens. A token is reused for at most **2.5 minutes** (AYA sessions die after ~3 minutes, whatever expiry they report), or until 30 s before AYA's reported expiry if that is sooner.
+2. Caches both tokens until 1 minute before AYA's reported expiry: the Key Token lasts **60 minutes**, the login **7 days**.
+   When the Key Token expires only `/token` is called again; a new Key Token does **not** need a new login.
+   The SDK logs in again only when the login expires or AYA rejects it (e.g. `8013`, after another login on the same merchant account).
 3. Retries token / login requests up to **3 times** (0.5 s, 1 s backoff) if AYA fails or answers without a token.
 4. If a call fails because the session is gone, it logs in again and retries the call. If that is rejected too, it logs in once more without reusing the shared session, and retries a last time. This covers HTTP `401`/`403`, AYA error code `8013` ("Your session has expired, please login again.", returned with HTTP 200) and messages mentioning token / expired / unauthorized.
 5. Concurrent calls share a single login.
