@@ -1,0 +1,10 @@
+# bunfig.toml — Bun configuration for this project
+# Docs: https://bun.com/docs/runtime/bunfig
+#
+# Machine-wide settings (shared package store) live in ~/.bunfig.toml and
+# apply only locally. This file is uploaded by `railway up`, so keep it portable.
+
+[install]
+# Isolated, pnpm-style node_modules: each package sees only its declared deps.
+# Same layout locally and on Railway; enables the shared store in ~/.bunfig.toml.
+linker = "isolated"
